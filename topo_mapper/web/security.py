@@ -15,10 +15,14 @@ import time
 from dataclasses import dataclass
 
 MIN_PASSWORD_LENGTH = 12
+MIN_TOKEN_LENGTH = 24
 MAX_FAILURES = 5
 LOCKOUT_SECONDS = 300
 MAX_TRACKED_CLIENTS = 1024
 OPEN_PATHS = {"/healthz"}
+# Read-only machine endpoints that also accept ``Authorization: Bearer <TOPO_SCRAPE_TOKEN>``,
+# so Prometheus and Grafana never need the dashboard password.
+TOKEN_PATHS = {"/metrics", "/api/graph/fields", "/api/graph/data", "/api/health"}
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
@@ -38,17 +42,23 @@ SECURITY_HEADERS = {
 class AuthConfig:
     user: str
     password: str
+    scrape_token: str | None = None
 
     @classmethod
     def from_env(cls) -> "AuthConfig | None":
         password = os.getenv("TOPO_WEB_PASSWORD", "")
+        token = os.getenv("TOPO_SCRAPE_TOKEN", "").strip() or None
         if not password:
+            if token:
+                raise SystemExit("TOPO_SCRAPE_TOKEN only works together with TOPO_WEB_PASSWORD.")
             return None
         if len(password) < MIN_PASSWORD_LENGTH:
             raise SystemExit(
                 f"TOPO_WEB_PASSWORD must be at least {MIN_PASSWORD_LENGTH} characters."
             )
-        return cls(user=os.getenv("TOPO_WEB_USER", "admin"), password=password)
+        if token and len(token) < MIN_TOKEN_LENGTH:
+            raise SystemExit(f"TOPO_SCRAPE_TOKEN must be at least {MIN_TOKEN_LENGTH} characters.")
+        return cls(user=os.getenv("TOPO_WEB_USER", "admin"), password=password, scrape_token=token)
 
 
 def is_loopback(host: str) -> bool:
@@ -84,6 +94,19 @@ def credentials_match(header: str | None, auth: AuthConfig) -> bool:
     user_ok = hmac.compare_digest(_digest(user), _digest(auth.user))
     pass_ok = hmac.compare_digest(_digest(password), _digest(auth.password))
     return user_ok and pass_ok
+
+
+def token_matches(header: str | None, token: str | None) -> bool:
+    """Constant-time check of an ``Authorization: Bearer`` header."""
+    if not token or not header or header[:7].lower() != "bearer ":
+        return False
+    return hmac.compare_digest(_digest(header[7:].strip()), _digest(token))
+
+
+def request_allowed(path: str, header: str | None, auth: AuthConfig) -> bool:
+    if credentials_match(header, auth):
+        return True
+    return path in TOKEN_PATHS and token_matches(header, auth.scrape_token)
 
 
 class FailureLimiter:

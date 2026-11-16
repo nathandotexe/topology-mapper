@@ -1,0 +1,112 @@
+# promtool test rules deploy/prometheus/rules/topo-mapper.rules.test.yml
+rule_files:
+  - topo-mapper.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # A target goes down while the probe itself keeps working.
+  - interval: 1m
+    input_series:
+      - series: 'topo_probe_up{job="topo-mapper",instance="viewer:8000",target="cloudflare"}'
+        values: "1 1 0x10"
+      - series: 'topo_probe_run_ok{job="topo-mapper",instance="viewer:8000",target="cloudflare"}'
+        values: "1x12"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: TopoTargetUnreachable
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: TopoTargetUnreachable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: topo-mapper
+              instance: viewer:8000
+              target: cloudflare
+            exp_annotations:
+              summary: "cloudflare is unreachable"
+              description: "The latest traces to cloudflare did not reach it. Check the topology view for the last hop that answered."
+
+  # mtr is broken: TopoProbeFailing, not TopoTargetUnreachable.
+  - interval: 1m
+    input_series:
+      - series: 'topo_probe_up{job="topo-mapper",instance="viewer:8000",target="modem"}'
+        values: "0x20"
+      - series: 'topo_probe_run_ok{job="topo-mapper",instance="viewer:8000",target="modem"}'
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: TopoTargetUnreachable
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: TopoProbeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: topo-mapper
+              instance: viewer:8000
+              target: modem
+            exp_annotations:
+              summary: "Probe of modem keeps failing"
+              description: "mtr itself is failing for modem (not the network). See the probe container logs."
+
+  # Stale data is judged against each target's own interval (60 s here, so 3 min).
+  # The last run happened at t=0 and never again.
+  - interval: 1m
+    input_series:
+      - series: 'topo_probe_last_run_timestamp_seconds{job="topo-mapper",instance="viewer:8000",target="modem"}'
+        values: "0x15"
+      - series: 'topo_probe_interval_seconds{job="topo-mapper",instance="viewer:8000",target="modem"}'
+        values: "60x15"
+      # Old database without an interval: falls back to 15 minutes.
+      - series: 'topo_probe_last_run_timestamp_seconds{job="topo-mapper",instance="viewer:8000",target="legacy"}'
+        values: "0x15"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: TopoProbeStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: topo-mapper
+              instance: viewer:8000
+              target: modem
+            exp_annotations:
+              summary: "No fresh probe data for modem"
+              description: "The probe has not recorded a run for modem in over three intervals. Is the probe container running?"
+
+  - interval: 1m
+    input_series:
+      - series: 'topo_path_changes_total{job="topo-mapper",instance="viewer:8000",target="quad9"}'
+        values: "0 0 0 1 1 1"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: TopoRouteChanged
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              job: topo-mapper
+              instance: viewer:8000
+              target: quad9
+            exp_annotations:
+              summary: "Route to quad9 changed"
+              description: "See /api/changes on the viewer for the old and new path."
+
+  - interval: 1m
+    input_series:
+      - series: 'topo_link_up{job="topo-mapper-cdp",instance="viewer-cdp:8000",a_device="core1",a_interface="Gi0/1",b_device="dist1",b_interface="Gi0/2"}'
+        values: "0x25"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: TopoLinkDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: topo-mapper-cdp
+              instance: viewer-cdp:8000
+              a_device: core1
+              a_interface: Gi0/1
+              b_device: dist1
+              b_interface: Gi0/2
+            exp_annotations:
+              summary: "Link core1 Gi0/1 - dist1 Gi0/2 is down"

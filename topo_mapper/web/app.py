@@ -10,11 +10,15 @@ Endpoints:
     GET /api/snapshot   the raw snapshot
     GET /api/paths      per-target hop tables               (--db only)
     GET /api/changes    recent route changes                (--db only)
-    GET /metrics        Prometheus exposition               (--db only)
+    GET /metrics        Prometheus exposition (probe or discovery metrics)
+    GET /api/graph/data     Grafana Node Graph nodes + edges (Infinity / Node Graph API)
+    GET /api/graph/fields   field list for the Node Graph API datasource
+    GET /api/health         datasource health check for Grafana
     GET /healthz        liveness, no auth, no data
 
 Everything except /healthz requires HTTP Basic auth when TOPO_WEB_PASSWORD is
-set, and the server refuses to bind a non-loopback address without it.
+set, and the server refuses to bind a non-loopback address without it. The
+/metrics and /api/graph/* endpoints also accept a TOPO_SCRAPE_TOKEN bearer token.
 """
 from __future__ import annotations
 
@@ -23,15 +27,16 @@ import secrets
 import time
 from pathlib import Path
 
-from ..exporters import to_cytoscape, to_simple_html
+from .. import __version__
+from ..exporters import grafana_fields, to_cytoscape, to_grafana_nodegraph, to_prometheus, to_simple_html
 from ..graph import load_snapshot
 from .security import (
     OPEN_PATHS,
     SECURITY_HEADERS,
     AuthConfig,
     FailureLimiter,
-    credentials_match,
     ensure_safe_bind,
+    request_allowed,
 )
 
 log = logging.getLogger(__name__)
@@ -69,7 +74,7 @@ def create_app(
         raise ValueError("create_app needs a snapshot_path or a db_path")
 
     app = FastAPI(
-        title="Topo Mapper", version="0.2.0", docs_url=None, redoc_url=None, openapi_url=None
+        title="Topo Mapper", version=__version__, docs_url=None, redoc_url=None, openapi_url=None
     )
     limiter = FailureLimiter()
     ephemeral_salt = secrets.token_hex(16)
@@ -82,7 +87,7 @@ def create_app(
             if limiter.blocked(client):
                 return PlainTextResponse("Too many failed attempts", status_code=429,
                                          headers={"Retry-After": "300", **SECURITY_HEADERS})
-            if not credentials_match(request.headers.get("authorization"), auth):
+            if not request_allowed(path, request.headers.get("authorization"), auth):
                 limiter.failure(client)
                 return PlainTextResponse(
                     "Authentication required", status_code=401,
@@ -107,7 +112,10 @@ def create_app(
 
     def current_snapshot() -> dict:
         if db_path is None:
-            return load_snapshot(snapshot_path)
+            try:
+                return load_snapshot(snapshot_path)
+            except (OSError, ValueError):
+                raise HTTPException(status_code=503, detail="No discovery snapshot yet") from None
         try:
             store, redactor = open_store()
         except HTTPException:
@@ -155,9 +163,23 @@ def create_app(
 
     @app.get("/metrics")
     def metrics():
+        if db_path is None:
+            return Response(to_prometheus(current_snapshot()), media_type=CONTENT_TYPE)
         store, redactor = open_store()
         with store:
             return Response(render_metrics(store, redactor), media_type=CONTENT_TYPE)
+
+    @app.get("/api/health")
+    def grafana_health():
+        return {"ok": True}
+
+    @app.get("/api/graph/fields")
+    def graph_fields():
+        return JSONResponse(grafana_fields())
+
+    @app.get("/api/graph/data")
+    def graph_data():
+        return JSONResponse(to_grafana_nodegraph(current_snapshot()))
 
     return app
 

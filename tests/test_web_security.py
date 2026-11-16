@@ -18,6 +18,8 @@ from topo_mapper.web.security import (  # noqa: E402
 )
 
 AUTH = AuthConfig("admin", "correct horse battery")
+TOKEN = "scrape-token-0123456789abcdef"
+TOKEN_AUTH = AuthConfig("admin", "correct horse battery", scrape_token=TOKEN)
 
 
 def basic(user, password):
@@ -46,7 +48,7 @@ GOOD = basic("admin", "correct horse battery")
 def test_everything_but_healthz_needs_credentials(client):
     assert client.get("/healthz").json() == {"ok": True}
     for path in ["/", "/api/topology", "/api/paths", "/api/changes", "/metrics", "/simple",
-                 "/static/cytoscape.min.js"]:
+                 "/static/cytoscape.min.js", "/api/graph/data", "/api/graph/fields", "/api/health"]:
         r = client.get(path)
         assert r.status_code == 401, path
         assert "Basic" in r.headers["www-authenticate"]
@@ -97,13 +99,49 @@ def test_no_data_yet_is_graceful(tmp_path):
     assert client.get("/metrics").status_code == 503
 
 
-def test_snapshot_mode_still_works_and_probe_endpoints_404(tmp_path):
+def test_snapshot_mode_serves_discovery_metrics_and_probe_endpoints_404(tmp_path):
     snap = tmp_path / "t.json"
-    snap.write_text(json.dumps({"version": 1, "generated_at": "x", "seeds": [], "stats": {},
-                                "devices": [], "links": []}))
+    snap.write_text(json.dumps({"version": 1, "generated_at": "2026-01-01T00:00:00+00:00",
+                                "seeds": [], "stats": {}, "devices": [], "links": []}))
     client = TestClient(create_app(snap))
     assert client.get("/api/topology").status_code == 200
-    assert client.get("/metrics").status_code == 404
+    metrics = client.get("/metrics")
+    assert metrics.status_code == 200 and "topo_discovery_last_run_timestamp_seconds 1767225600" in metrics.text
+    assert client.get("/api/graph/data").json() == {"nodes": [], "edges": []}
+    assert client.get("/api/paths").status_code == 404
+
+
+def test_snapshot_mode_without_snapshot_is_503(tmp_path):
+    client = TestClient(create_app(tmp_path / "missing.json"))
+    assert client.get("/metrics").status_code == 503
+    assert client.get("/api/graph/data").status_code == 503
+
+
+def test_scrape_token_opens_machine_endpoints_only(db):
+    client = TestClient(create_app(db_path=db, auth=TOKEN_AUTH))
+    bearer = {"Authorization": f"Bearer {TOKEN}"}
+    for path in ["/metrics", "/api/graph/data", "/api/graph/fields", "/api/health"]:
+        assert client.get(path, headers=bearer).status_code == 200, path
+        assert client.get(path, headers={"Authorization": "Bearer wrong-token-0123456789abc"}).status_code == 401
+    for path in ["/", "/api/topology", "/api/paths", "/api/snapshot", "/simple"]:
+        assert client.get(path, headers=bearer).status_code == 401, path
+        client.get("/metrics", headers=bearer)  # a success resets the lockout counter
+    assert client.get("/metrics", headers=GOOD).status_code == 200  # Basic auth still works
+
+
+def test_without_token_configured_bearer_is_rejected(client):
+    assert client.get("/metrics", headers={"Authorization": "Bearer "}).status_code == 401
+
+
+def test_graph_endpoints_shape(client):
+    fields = client.get("/api/graph/fields", headers=GOOD).json()
+    data = client.get("/api/graph/data", headers=GOOD).json()
+    node_fields = {f["field_name"] for f in fields["nodes_fields"]}
+    edge_fields = {f["field_name"] for f in fields["edges_fields"]}
+    assert data["nodes"] and data["edges"]
+    assert all(set(n) == node_fields for n in data["nodes"])
+    assert all(set(e) == edge_fields for e in data["edges"])
+    assert "1.1.1.1" not in json.dumps(data)
 
 
 def test_standalone_export_is_self_contained():
@@ -123,7 +161,16 @@ def test_bind_safety_and_password_rules(monkeypatch):
         AuthConfig.from_env()
     monkeypatch.setenv("TOPO_WEB_PASSWORD", "long enough password")
     assert AuthConfig.from_env().user == "admin"
+    assert AuthConfig.from_env().scrape_token is None
+    monkeypatch.setenv("TOPO_SCRAPE_TOKEN", "too-short")
+    with pytest.raises(SystemExit):
+        AuthConfig.from_env()
+    monkeypatch.setenv("TOPO_SCRAPE_TOKEN", TOKEN)
+    assert AuthConfig.from_env().scrape_token == TOKEN
     monkeypatch.delenv("TOPO_WEB_PASSWORD")
+    with pytest.raises(SystemExit):  # a token without a password would be silently useless
+        AuthConfig.from_env()
+    monkeypatch.delenv("TOPO_SCRAPE_TOKEN")
     assert AuthConfig.from_env() is None
 
 

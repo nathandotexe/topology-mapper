@@ -53,6 +53,8 @@ services:
       TOPO_WEB_USER: ${TOPO_WEB_USER:-admin}
       TOPO_WEB_PASSWORD: ${TOPO_WEB_PASSWORD:?set TOPO_WEB_PASSWORD in .env (12+ characters)}
       TOPO_REDACT_PUBLIC: ${TOPO_REDACT_PUBLIC:-1}
+      # Lets Prometheus/Grafana read /metrics and /api/graph/* without the dashboard password.
+      TOPO_SCRAPE_TOKEN: ${TOPO_SCRAPE_TOKEN:-}
     ports:
       - "127.0.0.1:8000:8000"
     security_opt:
@@ -64,7 +66,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-    # To let a Prometheus container scrape http://viewer:8000/metrics, join its network:
+    # To let a Prometheus container scrape http://viewer:8000/metrics (see deploy/), join its network:
     # networks:
     #   - default
     #   - monitoring
@@ -95,6 +97,7 @@ services:
     environment:
       TOPO_WEB_USER: ${TOPO_WEB_USER:-admin}
       TOPO_WEB_PASSWORD: ${TOPO_WEB_PASSWORD:?set TOPO_WEB_PASSWORD in .env (12+ characters)}
+      TOPO_SCRAPE_TOKEN: ${TOPO_SCRAPE_TOKEN:-}
     ports:
       - "127.0.0.1:8001:8000"
     security_opt:

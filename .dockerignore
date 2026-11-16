@@ -16,3 +16,5 @@ targets.yaml
 *.db-wal
 *.db-shm
 probe-topology.json
+deploy/
+.github/

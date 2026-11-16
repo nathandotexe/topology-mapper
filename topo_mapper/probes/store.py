@@ -24,7 +24,9 @@ CREATE TABLE IF NOT EXISTS probe_runs (
     ok INTEGER NOT NULL,
     reached INTEGER NOT NULL DEFAULT 0,
     error TEXT,
-    signature TEXT NOT NULL DEFAULT ''
+    signature TEXT NOT NULL DEFAULT '',
+    duration REAL,
+    interval REAL
 );
 CREATE INDEX IF NOT EXISTS idx_runs_target_id ON probe_runs(target, id);
 CREATE INDEX IF NOT EXISTS idx_runs_ts ON probe_runs(ts);
@@ -50,6 +52,9 @@ CREATE TABLE IF NOT EXISTS target_stats (
 );
 """
 
+# Columns added after the first release. Older databases get them on open.
+_ADDED_COLUMNS = {"probe_runs": {"duration": "REAL", "interval": "REAL"}}
+
 
 class StoreUnavailable(RuntimeError):
     """The database does not exist yet (the probe has not run)."""
@@ -64,6 +69,8 @@ class RunRecord:
     reached: bool
     error: str | None
     hops: tuple[Hop, ...]
+    duration: float | None = None
+    interval: float | None = None
 
 
 @dataclass(frozen=True)
@@ -105,7 +112,16 @@ class ProbeStore:
             self._db.execute("PRAGMA synchronous=NORMAL")
             self._db.execute("PRAGMA foreign_keys=ON")
             self._db.executescript(SCHEMA)
+            self._migrate()
         self._db.row_factory = sqlite3.Row
+
+    def _migrate(self) -> None:
+        for table, columns in _ADDED_COLUMNS.items():
+            have = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
+            for name, kind in columns.items():
+                if name not in have:
+                    self._db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        self._db.commit()
 
     def __enter__(self) -> "ProbeStore":
         return self
@@ -137,9 +153,10 @@ class ProbeStore:
         changed = False
         with self._db:
             cur = self._db.execute(
-                "INSERT INTO probe_runs(target, ts, ok, reached, error, signature) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (result.target, result.ts, int(result.ok), int(result.reached), result.error, signature),
+                "INSERT INTO probe_runs(target, ts, ok, reached, error, signature, duration, interval) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (result.target, result.ts, int(result.ok), int(result.reached), result.error, signature,
+                 result.duration, result.interval),
             )
             run_id = cur.lastrowid
             self._db.executemany(
@@ -186,6 +203,7 @@ class ProbeStore:
         ).fetchall()
         runs = []
         for row in rows:
+            columns = row.keys()  # a viewer may open a database the probe has not migrated yet
             hop_rows = self._db.execute(
                 "SELECT * FROM probe_hops WHERE run_id=? ORDER BY ttl", (row["id"],)
             ).fetchall()
@@ -201,6 +219,8 @@ class ProbeStore:
                 RunRecord(
                     id=row["id"], target=row["target"], ts=row["ts"], ok=bool(row["ok"]),
                     reached=bool(row["reached"]), error=row["error"], hops=hops,
+                    duration=row["duration"] if "duration" in columns else None,
+                    interval=row["interval"] if "interval" in columns else None,
                 )
             )
         return runs

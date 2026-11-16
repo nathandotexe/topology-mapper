@@ -86,7 +86,7 @@ Netmiko defaults → `.env` → inventory `defaults:` → inventory `devices.<ho
 |---|---|
 | `topo-mapper discover` | Walk a live topology, write a snapshot. `--mock DIR` replays captured output instead of SSH. |
 | `topo-mapper demo` | `discover` against the bundled mock lab. `--serve` to open the viewer. |
-| `topo-mapper export --format {cytoscape,grafana,mermaid,html,simple,json}` | Convert a snapshot. `--out -` for stdout. |
+| `topo-mapper export --format {cytoscape,grafana,mermaid,html,simple,prometheus,json}` | Convert a snapshot. `--out -` for stdout. |
 | `topo-mapper serve` | FastAPI backend + Cytoscape.js viewer for a snapshot, or `--db probe.db` for live hop data. Needs `TOPO_WEB_PASSWORD` to listen beyond loopback. |
 | `topo-mapper probe` | Trace paths to the targets in `targets.yaml` on a schedule and record hop health. `--once` runs a single round. |
 | `topo-mapper probe-snapshot` | Write the latest probe paths as a snapshot file (public IPs masked unless `--no-redact`). |
@@ -100,6 +100,7 @@ Key `discover` flags: `--protocol cdp,lldp`, `--enrich`, `--max-devices N`,
 {
   "version": 1,
   "generated_at": "2026-09-07T12:00:00+00:00",
+  "duration_seconds": 4.2,
   "seeds": ["10.0.0.1"],
   "stats": { "devices": 7, "reachable": 5, "failed": 1, "not_scanned": 1, "links": 7, "endpoints": 1 },
   "devices": [
@@ -126,11 +127,10 @@ nodes dashed red, click a node/edge for details, switchable layouts.
 JavaScript or CDN needed. Served at `/simple` by `topo-mapper serve`, or written
 to a file with `export --format simple --out report.html`.
 
-**Grafana Node Graph** — `export --format grafana --out nodegraph.json` produces
-`{ "nodes": [...], "edges": [...] }` matching the Node Graph panel's default
-field mapping. Serve it via the Infinity datasource (or the Node Graph API
-datasource) and drop a Node Graph panel on a dashboard in the existing
-homelab Grafana.
+**Grafana Node Graph** — `topo-mapper serve` exposes the live graph at
+`/api/graph/data` for a Node Graph panel; see
+[Prometheus and Grafana](#prometheus-and-grafana). For a one-off file,
+`export --format grafana --out nodegraph.json`.
 
 ## Hop monitor (no CDP/LLDP needed)
 
@@ -161,25 +161,18 @@ ICMP sockets; the Docker image takes care of both.
 | `topo_probe_up{target}` | latest trace reached the target |
 | `topo_probe_run_ok{target}` | the trace itself ran (0 means `mtr` failed, not the network) |
 | `topo_probe_last_run_timestamp_seconds{target}` | for stale-probe alerts |
-| `topo_target_rtt_seconds`, `topo_target_loss_ratio` | final hop |
+| `topo_probe_interval_seconds{target}` | configured interval, so staleness is judged per target |
+| `topo_probe_duration_seconds{target}` | how long the latest `mtr` run took |
+| `topo_target_rtt_seconds`, `topo_target_rtt_worst_seconds`, `topo_target_rtt_stdev_seconds` | final hop: average, worst, jitter |
+| `topo_target_loss_ratio` | final hop |
 | `topo_path_changes_total{target}` | counter of route changes |
-| `topo_hop_rtt_seconds`, `topo_hop_loss_ratio`, `topo_hop_responding` | by `target` and `hop` position |
+| `topo_hop_rtt_seconds`, `topo_hop_rtt_worst_seconds`, `topo_hop_rtt_stdev_seconds` | by `target` and `hop` position |
+| `topo_hop_loss_ratio`, `topo_hop_responding` | by `target` and `hop` position |
 | `topo_hop_info{target,hop,host,scope}` | which address sits at each position |
+| `topo_build_info{version,mode}` | always 1 |
 
-Example Prometheus alert rules:
-
-```yaml
-- alert: TargetUnreachable
-  expr: topo_probe_up == 0
-  for: 5m
-- alert: ProbeStale
-  expr: time() - topo_probe_last_run_timestamp_seconds > 900
-- alert: RouteChanged
-  expr: increase(topo_path_changes_total[1h]) > 0
-- alert: HopLoss
-  expr: topo_hop_loss_ratio > 0.05
-  for: 10m
-```
+Ready-made alert rules are in
+[`deploy/prometheus/rules/`](deploy/prometheus/rules/topo-mapper.rules.yml).
 
 **Reading loss correctly.** Routers in the middle of a path often rate-limit the
 ICMP replies a trace relies on, so a hop showing 60% loss followed by hops with
@@ -202,7 +195,10 @@ flagged.
   without `TOPO_WEB_PASSWORD` (12+ characters). It uses HTTP Basic auth with
   constant-time comparison, locks a client out for 5 minutes after 5 failed
   attempts, sends a strict Content-Security-Policy and other security headers,
-  and has the API docs disabled. Only `/healthz` is open. Basic auth is not
+  and has the API docs disabled. Only `/healthz` is open. An optional
+  `TOPO_SCRAPE_TOKEN` (24+ characters) opens `/metrics` and `/api/graph/*` to a
+  bearer token, so Prometheus and Grafana never hold the dashboard password; it
+  does not open the dashboard or the hop API. Basic auth is not
   encrypted, so reach the viewer over WireGuard/NetBird, an SSH tunnel, or a
   TLS reverse proxy, and never expose it to the internet.
 - Targets are validated (an IP or hostname that cannot start with `-`), the probe
@@ -242,9 +238,51 @@ the original CDP/LLDP flow: `discover` loops `discover --enrich` every
 at `http://127.0.0.1:8001`. If the lab devices are on a subnet the Docker bridge
 can't reach, switch `discover` to `network_mode: host`.
 
-Once a Grafana/Prometheus stack is back on the server, add a Node Graph panel
-fed by `topo-mapper export --format grafana` (see Visualization above) instead
-of, or alongside, the standalone viewer.
+## Prometheus and Grafana
+
+Everything needed is in [`deploy/`](deploy/):
+
+| File | What it is |
+|---|---|
+| `prometheus/prometheus.yml` | scrape jobs (bearer-token auth) to merge into your config |
+| `prometheus/rules/topo-mapper.rules.yml` | alerts: target unreachable, probe failing or stale, packet loss, route change, device/link down, scrape down |
+| `prometheus/rules/topo-mapper.rules.test.yml` | `promtool test rules` unit tests for the alerts |
+| `grafana/dashboards/topo-mapper.json` | dashboard: status tiles, live Node Graph, RTT / loss / jitter / route changes, hop-by-hop table |
+| `grafana/provisioning/` | Infinity datasource, Prometheus datasource (only for the bundled stack), dashboard provider |
+| `docker-compose.monitoring.yml` | Prometheus + Grafana already wired to the hop monitor |
+
+**Try it end to end:**
+
+```bash
+# .env: TOPO_WEB_PASSWORD, TOPO_SCRAPE_TOKEN (openssl rand -hex 32), GRAFANA_ADMIN_PASSWORD
+docker compose -f docker-compose.yml -f deploy/docker-compose.monitoring.yml up -d --build
+```
+
+Grafana is at http://127.0.0.1:3000 (dashboard *Network > Topo Mapper*), Prometheus at
+http://127.0.0.1:9090.
+
+**Into an existing homelab stack:**
+
+1. Set `TOPO_SCRAPE_TOKEN` in `.env` and restart the viewer.
+2. Put Prometheus on the same Docker network as `viewer` (see the comments in
+   `docker-compose.yml`), store the token in a file Prometheus can read, and add the
+   `topo-mapper` job from `deploy/prometheus/prometheus.yml` plus the rules file.
+3. In Grafana install the **Infinity** plugin (`yesoreyeram-infinity-datasource`) and add
+   an Infinity datasource with base URL `http://viewer:8000`, *Bearer token* auth with the
+   same token, and `http://viewer:8000` under allowed hosts. Or copy
+   `grafana/provisioning/datasources/topo-mapper.yml`.
+4. Import `grafana/dashboards/topo-mapper.json` and pick your Prometheus and Infinity
+   datasources in the variables at the top.
+
+The graph endpoints also speak the
+[Node Graph API](https://grafana.com/grafana/plugins/hamedkarbasi93-nodegraphapi-datasource/) datasource protocol
+(`/api/graph/fields`, `/api/graph/data`, `/api/health`), if you prefer that plugin.
+
+The CDP/LLDP viewer (`viewer-cdp`) serves the same endpoints with discovery metrics:
+`topo_device_up`, `topo_link_up`, `topo_discovery_devices{state}`,
+`topo_discovery_last_run_timestamp_seconds` and `topo_discovery_duration_seconds`. Without
+a viewer, `topo-mapper export --format prometheus --out /var/lib/node_exporter/textfile/topo.prom`
+writes the same metrics for node_exporter's textfile collector.
 
 ## Mock lab layout
 
@@ -283,10 +321,12 @@ topo_mapper/
   models.py         Device / Link / NeighborRecord
   graph.py          NetworkX graph + JSON snapshot
   connections.py    Netmiko backend + file-backed mock lab
-  exporters/        cytoscape / grafana / mermaid / standalone html
+  promtext.py       Prometheus text exposition helper
+  exporters/        cytoscape / grafana / mermaid / prometheus / standalone html
   probes/           hop monitor: targets, mtr runner, SQLite history, metrics, masking
   web/              FastAPI app (auth, headers) + bundled Cytoscape.js viewer
   demo_lab/         bundled captured output for `topo-mapper demo`
+deploy/             Prometheus scrape config + alert rules, Grafana dashboard + provisioning
 ```
 
 ## Roadmap
@@ -295,7 +335,9 @@ topo_mapper/
 - Persist snapshots to Postgres for topology history / diffing
 - NAPALM backend option for multi-vendor normalization
 - Concurrent discovery workers
-- Hop monitor: latency/loss history charts in the viewer, merging CDP/LLDP and probed paths in one graph
+- LAN discovery for the hop monitor (router ARP table, ping sweep, `lldpd` on Linux hosts)
+- Merging CDP/LLDP and probed paths in one graph
+- Topology history and diffs for both modes
 
 ## License
 

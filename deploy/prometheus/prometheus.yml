@@ -1,0 +1,35 @@
+# Scrape jobs for Topo Mapper. Merge the two jobs below into your existing
+# prometheus.yml (and the rule_files entry), or use this file as-is with
+# deploy/docker-compose.monitoring.yml.
+#
+# Auth: set TOPO_SCRAPE_TOKEN on the viewer and give Prometheus the same value
+# in a file. It only opens /metrics and /api/graph/*, never the dashboard.
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/rules/topo-mapper.rules.yml
+
+scrape_configs:
+  # Hop monitor (`topo-mapper serve --db ...`, the `viewer` compose service).
+  # The probe writes once per target interval (60-300 s); 30 s scrapes are plenty.
+  - job_name: topo-mapper
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/topo_scrape_token
+    static_configs:
+      - targets: ["viewer:8000"]
+
+  # CDP/LLDP discovery (`topo-mapper serve --in topology.json`, the `viewer-cdp`
+  # service of `docker compose --profile cdp`). Uncomment if you run it; left on
+  # without it, TopoMapperScrapeDown would fire forever.
+  # - job_name: topo-mapper-cdp
+  #   scrape_interval: 60s
+  #   metrics_path: /metrics
+  #   authorization:
+  #     type: Bearer
+  #     credentials_file: /run/secrets/topo_scrape_token
+  #   static_configs:
+  #     - targets: ["viewer-cdp:8000"]

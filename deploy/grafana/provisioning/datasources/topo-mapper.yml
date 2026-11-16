@@ -1,0 +1,23 @@
+# Infinity datasource that reads the live topology from the viewer for the
+# Node Graph panel. Needs the plugin: grafana cli plugins install yesoreyeram-infinity-datasource
+# (or GF_INSTALL_PLUGINS=yesoreyeram-infinity-datasource in the Grafana container).
+#
+# TOPO_SCRAPE_TOKEN must be set in Grafana's environment; Grafana expands it here.
+# If you'd rather add the datasource by hand: Connections > Add > Infinity,
+# Base URL http://viewer:8000, Authentication "Bearer Token", Allowed hosts
+# http://viewer:8000.
+apiVersion: 1
+
+datasources:
+  - name: Topo Mapper
+    uid: topo-mapper
+    type: yesoreyeram-infinity-datasource
+    access: proxy
+    url: http://viewer:8000
+    editable: true
+    jsonData:
+      auth_method: bearerToken
+      allowedHosts:
+        - http://viewer:8000
+    secureJsonData:
+      bearerToken: $TOPO_SCRAPE_TOKEN

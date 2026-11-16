@@ -1,0 +1,12 @@
+# Only for deploy/docker-compose.monitoring.yml. If your Grafana already has a
+# Prometheus datasource, don't copy this file: the dashboard lets you pick one.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true

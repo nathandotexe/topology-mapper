@@ -44,7 +44,8 @@ class Monitor:
             result = self._probe(target)
         except Exception:  # keep the loop alive whatever the probe does
             log.exception("probe of %s crashed", target.name)
-            result = PathResult(target=target.name, ts=time.time(), ok=False, error="probe crashed")
+            result = PathResult(target=target.name, ts=time.time(), ok=False, error="probe crashed",
+                                interval=target.interval)
         changed = self.store.record(result)
         if not result.ok:
             log.warning("probe %s failed: %s", target.name, result.error)

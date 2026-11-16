@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -75,11 +76,9 @@ def _run_discovery(args, *, mock_lab: MockLab | None) -> dict:
         max_devices=args.max_devices,
         keep_domain=args.keep_domain,
     )
+    started = time.monotonic()
     result = discoverer.run(seeds)
-    return build_snapshot(result, seeds)
-
-
-# --------------------------------------------------------------------- commands
+    return build_snapshot(result, seeds, duration_seconds=time.monotonic() - started)
 
 
 def cmd_discover(args) -> None:
@@ -225,7 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--format",
         required=True,
         choices=sorted(FORMATS),
-        help="cytoscape | grafana | mermaid | html | simple | json",
+        help="cytoscape | grafana | mermaid | html | simple | prometheus | json",
     )
     p_exp.add_argument("--out", default="-", help="output file, or - for stdout")
     p_exp.set_defaults(func=cmd_export)

@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 
 import pytest
 
@@ -23,7 +24,7 @@ from topo_mapper.probes import (
 from topo_mapper.probes.graphview import build_changes_api, build_path_snapshot, build_paths_api
 from topo_mapper.probes.metrics import render_metrics
 from topo_mapper.probes.monitor import Monitor
-from topo_mapper.probes.store import same_path
+from topo_mapper.probes.store import SCHEMA, same_path
 from topo_mapper.probes.targets import parse_targets
 
 
@@ -126,6 +127,13 @@ class TestMtr:
         assert not seen["kwargs"].get("shell")
         assert set(seen["kwargs"]["env"]) == {"PATH", "LC_ALL"}
 
+    def test_result_carries_duration_and_interval(self):
+        ticks = iter([10.0, 12.5])
+        ok = subprocess.CompletedProcess([], 0, stdout=mtr_json(hub(1, "10.0.0.1")), stderr="")
+        res = run_mtr(Target("t", "10.0.0.1", interval=90), runner=lambda *a, **k: ok,
+                      clock=lambda: next(ticks))
+        assert res.ok and res.duration == 2.5 and res.interval == 90
+
     def test_failures_become_results_not_exceptions(self):
         def raises(exc):
             def runner(cmd, **kwargs):
@@ -169,7 +177,8 @@ class TestStore:
         db = tmp_path / "sub" / "p.db"
         with ProbeStore(db) as store:
             salt = store.salt()
-        assert oct(os.stat(db).st_mode & 0o777) == "0o600"
+        if sys.platform != "win32":  # Windows has no POSIX permission bits
+            assert oct(os.stat(db).st_mode & 0o777) == "0o600"
         assert len(salt) == 32
         with ProbeStore(db) as again, ProbeStore(db, readonly=True) as ro:
             assert again.salt() == salt == ro.salt()
@@ -213,6 +222,26 @@ class TestStore:
     def test_missing_database(self, tmp_path):
         with pytest.raises(StoreUnavailable):
             ProbeStore(tmp_path / "nope.db", readonly=True)
+
+    def test_duration_and_interval_round_trip(self, tmp_path):
+        with ProbeStore(tmp_path / "p.db") as store:
+            store.record(PathResult("t", 1.0, True, True, (Hop(1, "10.0.0.1"),), duration=2.5, interval=60))
+            [run] = store.latest_runs()
+        assert (run.duration, run.interval) == (2.5, 60)
+
+    def test_old_database_is_migrated_and_readable(self, tmp_path):
+        db = tmp_path / "old.db"
+        old_schema = SCHEMA.replace(",\n    duration REAL,\n    interval REAL", "")
+        assert "duration" not in old_schema
+        con = sqlite3.connect(db)
+        con.executescript(old_schema + "INSERT INTO probe_runs(target, ts, ok, reached) VALUES ('t', 1.0, 1, 1);")
+        con.close()
+        with ProbeStore(db, readonly=True) as ro:  # viewer opened before the probe migrated
+            [run] = ro.latest_runs()
+            assert run.duration is None and run.interval is None
+        with ProbeStore(db) as store:
+            store.record(result("t", ["10.0.0.1"], ts=2.0))
+            assert [r.ts for r in store.latest_runs()] == [2.0]
 
 
 class TestRedactor:
@@ -282,6 +311,21 @@ class TestGraphAndMetrics:
         assert not by_target["blackhole"]["reached"]
         assert changes["changes"][0]["old_path"][2] != "8.8.4.4"
         assert "1.1.1.1" not in json.dumps(paths) + json.dumps(changes)
+
+    def test_metrics_keep_timestamp_precision_and_export_jitter(self, tmp_path):
+        with ProbeStore(tmp_path / "p.db") as store:
+            store.record(PathResult("t", 1731700000.5, True, True,
+                                    (Hop(1, "10.0.0.1", avg=4.0, worst=9.0, stdev=1.5),),
+                                    duration=3.25, interval=300))
+            text = render_metrics(store, Redactor("s"))
+        assert 'topo_probe_last_run_timestamp_seconds{target="t"} 1731700000.5' in text
+        assert 'topo_probe_interval_seconds{target="t"} 300' in text
+        assert 'topo_probe_duration_seconds{target="t"} 3.25' in text
+        assert 'topo_target_rtt_stdev_seconds{target="t"} 0.0015' in text
+        assert 'topo_target_rtt_worst_seconds{target="t"} 0.009' in text
+        assert 'topo_hop_rtt_stdev_seconds{target="t",hop="1"} 0.0015' in text
+        assert 'topo_build_info{version="' in text and 'mode="probe"' in text
+        assert "e+" not in text
 
     def test_metrics_text(self, populated):
         with ProbeStore(populated, readonly=True) as store:

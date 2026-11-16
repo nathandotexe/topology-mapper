@@ -39,6 +39,8 @@ class PathResult:
     reached: bool = False  # the last probed hop answered, i.e. the target was reached
     hops: tuple[Hop, ...] = ()
     error: str | None = None
+    duration: float | None = None  # seconds the probe took
+    interval: float | None = None  # seconds between probes of this target
 
     @property
     def signature(self) -> str:
@@ -119,6 +121,7 @@ def run_mtr(
     max_hops: int = MAX_HOPS,
     runner=subprocess.run,
     now=time.time,
+    clock=time.monotonic,
 ) -> PathResult:
     """Probe one target.
 
@@ -131,9 +134,11 @@ def run_mtr(
     cmd = [mtr_bin, "-j", "-n", "-c", str(target.count), "-m", str(max_hops), "--", target.host]
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin"), "LC_ALL": "C"}
     ts = now()
+    started = clock()
 
     def failed(message: str) -> PathResult:
-        return PathResult(target=target.name, ts=ts, ok=False, error=message)
+        return PathResult(target=target.name, ts=ts, ok=False, error=message,
+                          duration=clock() - started, interval=target.interval)
 
     try:
         proc = runner(
@@ -160,4 +165,5 @@ def run_mtr(
         hops, reached = parse_mtr_json(proc.stdout)
     except ProbeError as exc:
         return failed(str(exc))
-    return PathResult(target=target.name, ts=ts, ok=True, reached=reached, hops=hops)
+    return PathResult(target=target.name, ts=ts, ok=True, reached=reached, hops=hops,
+                      duration=clock() - started, interval=target.interval)

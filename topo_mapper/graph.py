@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,7 +56,9 @@ def build_graph(result: DiscoveryResult) -> nx.Graph:
     return graph
 
 
-def build_snapshot(result: DiscoveryResult, seeds: list[str]) -> dict:
+def build_snapshot(
+    result: DiscoveryResult, seeds: list[str], duration_seconds: float | None = None
+) -> dict:
     devices = []
     for dev in result.devices.values():
         devices.append(
@@ -85,7 +89,7 @@ def build_snapshot(result: DiscoveryResult, seeds: list[str]) -> dict:
 
     reachable = sum(1 for d in result.devices.values() if d.reachable)
     failed = sum(1 for d in result.devices.values() if d.errors and not d.reachable)
-    return {
+    snapshot = {
         "version": SNAPSHOT_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "seeds": list(seeds),
@@ -100,10 +104,22 @@ def build_snapshot(result: DiscoveryResult, seeds: list[str]) -> dict:
         "devices": sorted(devices, key=lambda d: d["name"]),
         "links": sorted(links, key=lambda l: (l["a_device"], l["a_interface"])),
     }
+    if duration_seconds is not None:
+        snapshot["duration_seconds"] = round(duration_seconds, 3)
+    return snapshot
 
 
 def save_snapshot(path: str | Path, snapshot: dict) -> None:
-    Path(path).write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
+    """Write atomically: the viewer and Prometheus may read the file at any moment."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(snapshot, indent=2) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def load_snapshot(path: str | Path) -> dict:
