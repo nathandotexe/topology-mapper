@@ -1,0 +1,12 @@
+# Loads every dashboard JSON in /var/lib/grafana/dashboards/topo-mapper into a
+# "Network" folder. Mount deploy/grafana/dashboards there.
+apiVersion: 1
+
+providers:
+  - name: topo-mapper
+    folder: Network
+    type: file
+    allowUiUpdates: true
+    updateIntervalSeconds: 60
+    options:
+      path: /var/lib/grafana/dashboards/topo-mapper

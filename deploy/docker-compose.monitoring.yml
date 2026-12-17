@@ -1,0 +1,59 @@
+# Optional Prometheus + Grafana next to the hop monitor, already wired up.
+# Use it to try the integration, or as a reference for your existing stack.
+#
+#   # .env needs TOPO_WEB_PASSWORD and TOPO_SCRAPE_TOKEN (openssl rand -hex 32)
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.monitoring.yml up -d --build
+#
+# Grafana: http://127.0.0.1:3000 (admin / GRAFANA_ADMIN_PASSWORD), dashboard "Network > Topo Mapper".
+# Prometheus: http://127.0.0.1:9090
+#
+# Paths below are relative to the repository root (the first -f file's directory).
+
+services:
+  viewer:
+    environment:
+      TOPO_SCRAPE_TOKEN: ${TOPO_SCRAPE_TOKEN:?set TOPO_SCRAPE_TOKEN in .env (24+ characters)}
+
+  prometheus:
+    image: prom/prometheus:v3.0.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    secrets:
+      - topo_scrape_token
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - viewer
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    environment:
+      GF_INSTALL_PLUGINS: yesoreyeram-infinity-datasource
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      TOPO_SCRAPE_TOKEN: ${TOPO_SCRAPE_TOKEN}
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards/topo-mapper:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+
+secrets:
+  topo_scrape_token:
+    environment: TOPO_SCRAPE_TOKEN
+
+volumes:
+  prometheus-data:
+  grafana-data:

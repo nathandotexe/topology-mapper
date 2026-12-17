@@ -1,0 +1,98 @@
+# Alert rules for Topo Mapper. Load from prometheus.yml:
+#
+#   rule_files:
+#     - /etc/prometheus/rules/topo-mapper.rules.yml
+#
+# Check with: promtool check rules topo-mapper.rules.yml
+#             promtool test rules topo-mapper.rules.test.yml
+groups:
+  - name: topo-mapper-probe
+    rules:
+      - alert: TopoTargetUnreachable
+        # run_ok == 1 so a broken mtr shows up as TopoProbeFailing instead.
+        expr: topo_probe_up == 0 and on(job, instance, target) topo_probe_run_ok == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.target }} is unreachable"
+          description: "The latest traces to {{ $labels.target }} did not reach it. Check the topology view for the last hop that answered."
+
+      - alert: TopoProbeFailing
+        expr: topo_probe_run_ok == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Probe of {{ $labels.target }} keeps failing"
+          description: "mtr itself is failing for {{ $labels.target }} (not the network). See the probe container logs."
+
+      - alert: TopoProbeStale
+        # Three missed intervals. Databases written before v0.2 have no interval: fall back to 15 min.
+        expr: |
+          (time() - topo_probe_last_run_timestamp_seconds)
+            > on(job, instance, target)
+          (3 * topo_probe_interval_seconds)
+          or
+          (time() - topo_probe_last_run_timestamp_seconds) > 900
+            unless on(job, instance, target) topo_probe_interval_seconds
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No fresh probe data for {{ $labels.target }}"
+          description: "The probe has not recorded a run for {{ $labels.target }} in over three intervals. Is the probe container running?"
+
+      - alert: TopoTargetPacketLoss
+        expr: topo_target_loss_ratio > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.target }} has {{ $value | humanizePercentage }} packet loss"
+
+      - alert: TopoRouteChanged
+        expr: increase(topo_path_changes_total[30m]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "Route to {{ $labels.target }} changed"
+          description: "See /api/changes on the viewer for the old and new path."
+
+  - name: topo-mapper-discovery
+    rules:
+      - alert: TopoDiscoveryStale
+        expr: time() - topo_discovery_last_run_timestamp_seconds > 3600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CDP/LLDP discovery has not completed in over an hour"
+
+      - alert: TopoDeviceUnreachable
+        # Discovery re-runs every 15 min by default, so this waits for two runs.
+        expr: topo_device_up == 0
+        for: 20m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Discovery cannot log in to {{ $labels.device }}"
+
+      - alert: TopoLinkDown
+        expr: topo_link_up == 0
+        for: 20m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Link {{ $labels.a_device }} {{ $labels.a_interface }} - {{ $labels.b_device }} {{ $labels.b_interface }} is down"
+
+  - name: topo-mapper-scrape
+    rules:
+      - alert: TopoMapperScrapeDown
+        expr: up{job=~"topo-mapper.*"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus cannot scrape Topo Mapper ({{ $labels.instance }})"
+          description: "Check the viewer container and the scrape token."

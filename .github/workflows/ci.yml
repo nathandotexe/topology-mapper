@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: pip install -e ".[web,dev]"
+      - run: pytest -q
+
+  prometheus-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check config and rules, run rule unit tests
+        run: |
+          docker run --rm --entrypoint /bin/sh -v "$PWD/deploy/prometheus:/p:ro" prom/prometheus:v3.0.0 -c '
+            set -e
+            promtool check rules /p/rules/topo-mapper.rules.yml
+            cd /p/rules && promtool test rules topo-mapper.rules.test.yml
+            sed "s#/etc/prometheus/rules/#/p/rules/#" /p/prometheus.yml > /tmp/prometheus.yml
+            promtool check config --syntax-only /tmp/prometheus.yml
+          '
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t topo-mapper:ci .
+      - name: Smoke test the image
+        run: |
+          docker run --rm topo-mapper:ci --version
+          docker run --rm --entrypoint mtr topo-mapper:ci --version
+      - name: Compose files are valid
+        env:
+          TOPO_WEB_PASSWORD: ci-password-0123
+          TOPO_SCRAPE_TOKEN: ci-token-0123456789abcdef0123
+          GRAFANA_ADMIN_PASSWORD: ci
+        run: |
+          touch targets.yaml
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.yml -f deploy/docker-compose.monitoring.yml config -q
+          python3 -c "import json; json.load(open('deploy/grafana/dashboards/topo-mapper.json'))"
